@@ -29,22 +29,31 @@ if ! command -v rustc &>/dev/null; then
   exit 1
 fi
 
-# Prefer the project's own .venv when no virtualenv is already active. Whatever
-# pyinstaller is first on PATH decides which environment gets frozen into the
-# sidecar — with a conda base active that silently bundles conda's site-packages
-# instead of requirements.txt, producing a much larger binary built from the
-# wrong dependency set. An explicitly activated venv still wins.
-if [ -z "${VIRTUAL_ENV:-}" ] && [ -x "$PROJECT_ROOT/.venv/bin/pyinstaller" ]; then
-  export PATH="$PROJECT_ROOT/.venv/bin:$PATH"
-  echo "Using project virtualenv: $PROJECT_ROOT/.venv"
+# Which Python gets frozen into the sidecar is decided by the venv used here,
+# so choose it explicitly — never "whatever pyinstaller is first on PATH" (a
+# conda base there bundles conda's Python/SQLite, which deadlocked under load).
+# Order: $TASKOS_SIDECAR_VENV, then an active virtualenv, then $PROJECT_ROOT/.venv.
+# Venvs inside iCloud Drive or built on conda are refused.
+SIDECAR_VENV="${TASKOS_SIDECAR_VENV:-${VIRTUAL_ENV:-}}"
+if [ -z "$SIDECAR_VENV" ] && [ -d "$PROJECT_ROOT/.venv" ]; then
+  SIDECAR_VENV="$PROJECT_ROOT/.venv"
 fi
-
-if ! command -v pyinstaller &>/dev/null; then
-  echo "ERROR: pyinstaller not found. Install it:"
-  echo "  pip install -r requirements.txt"
+if [ -z "$SIDECAR_VENV" ] || [ ! -x "$SIDECAR_VENV/bin/pyinstaller" ]; then
+  echo "ERROR: no virtualenv with pyinstaller. Set TASKOS_SIDECAR_VENV to one created with"
+  echo "  python3 -m venv <dir> && <dir>/bin/pip install -r requirements.txt"
   exit 1
 fi
-
+SIDECAR_VENV="$(cd "$SIDECAR_VENV" && pwd)"
+case "$SIDECAR_VENV" in
+  *"/Mobile Documents/"*) echo "ERROR: $SIDECAR_VENV is inside iCloud Drive; use a venv outside it."; exit 1 ;;
+esac
+if grep -qiE "conda|miniforge|mamba" "$SIDECAR_VENV/pyvenv.cfg" 2>/dev/null; then
+  echo "ERROR: $SIDECAR_VENV is built on a conda Python; use a python.org/Homebrew Python venv."
+  exit 1
+fi
+export PATH="$SIDECAR_VENV/bin:$PATH"
+echo "Sidecar venv: $SIDECAR_VENV"
+"$SIDECAR_VENV/bin/python" -c 'import sys, sqlite3; print(f"Bundling Python {sys.version.split()[0]} ({sys.base_prefix}), SQLite {sqlite3.sqlite_version}")'
 echo "pyinstaller: $(command -v pyinstaller)"
 
 if [ ! -f "backend/server.py" ]; then
