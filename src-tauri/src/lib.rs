@@ -29,7 +29,20 @@ pub fn run() {
             // plus its WAL/SHM companions (safe: this app has not opened it
             // yet). When both exist, the canonical file wins and the legacy
             // copy is left untouched.
-            let db_path = match std::env::var("HOME") {
+            // Test override: an explicit TASKOS_DB_PATH in the app's own launch
+            // environment wins (e.g. pointing a test build at a copy of the
+            // database). Normal launches don't set it and use the canonical path.
+            let db_override = std::env::var_os("TASKOS_DB_PATH")
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from);
+            let db_path = if let Some(path) = db_override {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+                }
+                eprintln!("[taskos] TASKOS_DB_PATH override in effect");
+                path
+            } else { match std::env::var("HOME") {
                 Ok(home) => {
                     let canonical_dir = std::path::PathBuf::from(&home).join(".taskmanager");
                     std::fs::create_dir_all(&canonical_dir)
@@ -67,7 +80,7 @@ pub fn run() {
                         .map_err(|e| format!("could not create app data directory: {e}"))?;
                     dir.join("taskos.db")
                 }
-            };
+            } };
 
             eprintln!("[taskos] db_path = {}", db_path.display());
 
