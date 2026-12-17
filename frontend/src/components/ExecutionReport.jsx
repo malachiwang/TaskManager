@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useRefreshToken } from '../viewPane.jsx';
 import {
   fetchExecutionReport, fetchEstimateReport, fetchPatternsReport, fetchForecast,
 } from '../api.js';
@@ -40,18 +41,26 @@ export default function ExecutionReport({ start, end }) {
   const [openWeek, setOpenWeek] = useState(null);
   const [logOpen, setLogOpen] = useState(false);
 
+  // A new period clears; a return to Reports (refreshToken, viewPane.jsx)
+  // refreshes in place.
+  const refreshToken = useRefreshToken();
+  const queryShownRef = useRef(null);
   useEffect(() => {
-    setExec(null);
-    setExecError(null);
+    const query = `${start}|${end}|${includeEntries}`;
+    if (queryShownRef.current !== query) {
+      setExec(null);
+      setExecError(null);
+      queryShownRef.current = query;
+    }
     fetchExecutionReport(start, end, includeEntries)
       .then(setExec).catch((e) => setExecError(e.message));
-  }, [start, end, includeEntries]);
+  }, [start, end, includeEntries, refreshToken]);
 
   useEffect(() => {
     fetchEstimateReport().then(setEstimates).catch(() => setEstimates(null));
     fetchPatternsReport().then(setPatterns).catch(() => setPatterns(null));
     fetchForecast(8).then(setForecast).catch(() => setForecast(null));
-  }, []);
+  }, [refreshToken]);
 
   if (execError) return <div className="ws-empty">Could not load execution data: {execError}</div>;
   if (!exec) return <div className="ws-empty">Loading execution data…</div>;

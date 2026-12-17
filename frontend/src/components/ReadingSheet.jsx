@@ -11,6 +11,7 @@ import ReadingBookModal, { PRIORITY_LABELS } from './ReadingBookModal.jsx';
 import KeyboardHelp from './KeyboardHelp.jsx';
 import WorkspaceSearch from './WorkspaceSearch.jsx';
 import { matchKeybind, resolveKeybinds, canDismiss } from '../keybinds.js';
+import { useOnReactivate, usePaneActiveRef, useViewReady } from '../viewPane.jsx';
 import { normalizeSafeUrl } from '../linkUtils.js';
 import { handleSafeLinkClick } from '../openExternalLink.js';
 
@@ -76,14 +77,16 @@ export default function ReadingSheet({ searchTarget = null, onTargetConsumed = (
   const helpBtnRef = useRef(null);
   const helpPanelRef = useRef(null);
   const helpCloseBtnRef = useRef(null);
-  const [resolvedKb] = useState(resolveKeybinds);
+  const [resolvedKb, setResolvedKb] = useState(resolveKeybinds);
 
   // Both requests are timeout-bounded in api.js, so this chain always settles
   // and `.finally` always clears the loading gate. A single book's history
   // failing still falls back to [] as before — with a bound, that fallback now
   // also covers a request that hangs instead of holding Promise.all forever.
-  const load = useCallback(() => {
-    setLoading(true);
+  // `quiet` (background refresh when the pane is shown again) keeps the
+  // current list on screen instead of the loading state.
+  const load = useCallback(({ quiet = false } = {}) => {
+    if (!quiet) setLoading(true);
     setError(null);
     fetchReadingBooks()
       .then(async (rows) => {
@@ -100,6 +103,14 @@ export default function ReadingSheet({ searchTarget = null, onTargetConsumed = (
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  // Kept-alive pane (viewPane.jsx).
+  const paneActiveRef = usePaneActiveRef();
+  useViewReady(!loading);
+  useOnReactivate(() => {
+    load({ quiet: true });
+    setResolvedKb(resolveKeybinds());
+  });
 
   const q = searchQuery.trim().toLowerCase();
   const matchesSearch = (b) => !q
@@ -245,6 +256,7 @@ export default function ReadingSheet({ searchTarget = null, onTargetConsumed = (
 
   useEffect(() => {
     function onKeyDown(e) {
+      if (!paneActiveRef.current) return; // pane hidden — another view has the keys
       const s = stateRef.current;
       const kb = resolvedKb;
 

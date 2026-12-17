@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { useRefreshToken } from '../viewPane.jsx';
 import { fetchDashboard, fetchSnapshotPressure, fetchTasks } from '../api.js';
 import SemesterSignals from './SemesterSignals.jsx';
 import { urgencyClass, urgencyReason, urgencyLabel, URGENCY_BANDS } from '../urgency.js';
@@ -39,9 +40,10 @@ import {
 function PressureChanges({ currentSections }) {
   const [snap, setSnap] = useState(null);
   const [err, setErr] = useState(null);
+  const refreshToken = useRefreshToken();
   useEffect(() => {
     fetchSnapshotPressure(30).then(setSnap).catch((e) => setErr(e.message));
-  }, []);
+  }, [refreshToken]);
 
   if (err) return <div className="ws-empty">Error: {err}</div>;
   if (!snap) return <div className="ws-empty">Loading…</div>;
@@ -338,12 +340,16 @@ function PressureHeatmap() {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
 
+  // Changing the range clears; a return to Reports (refreshToken) refreshes
+  // in place.
+  const refreshToken = useRefreshToken();
+  const daysShownRef = useRef(days);
   useEffect(() => {
-    setData(null);
+    if (daysShownRef.current !== days) { setData(null); daysShownRef.current = days; }
     fetchSnapshotPressure(days)
       .then(setData)
       .catch((e) => setError(e.message));
-  }, [days]);
+  }, [days, refreshToken]);
 
   const dayOptions = [7, 14, 30, 60, 90];
 
@@ -467,14 +473,19 @@ export default function Dashboard() {
   const [tasks, setTasks] = useState(null);
   const [tasksError, setTasksError] = useState(null);
   const [lens, setLens] = useState('donow'); // active dashboard lens (chip selection)
-  // Dashboard reads display/recommendation preferences on mount (they are edited
-  // in Settings → Dashboard; the tab remounts on switch, so changes apply then).
+  // Dashboard reads display/recommendation preferences on mount and on each
+  // return to Reports (they are edited in Settings → Dashboard, and Reports
+  // now stays mounted while Settings is open).
   const [prefs, setPrefs] = useState(loadPreferences);
+  const refreshToken = useRefreshToken();
+  useEffect(() => {
+    if (refreshToken > 0) setPrefs(loadPreferences());
+  }, [refreshToken]);
 
   useEffect(() => {
     fetchDashboard().then(setData).catch((e) => setError(e.message));
     fetchTasks().then(setTasks).catch((e) => setTasksError(e.message));
-  }, []);
+  }, [refreshToken]);
 
   // Recommendation handlers (localStorage + state only; never touch task data).
   const handleDismiss = (taskId, types) => {

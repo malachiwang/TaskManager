@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import Dashboard from './Dashboard.jsx';
 import { fetchTasks, fetchCompletions, fetchSnapshotPressure, fetchReadingBooks, fetchHiatusPeriodsInRange } from '../api.js';
 import ExecutionReport from './ExecutionReport.jsx';
+import { useOnReactivate, useRefreshToken, useViewReady } from '../viewPane.jsx';
 import { urgencyClass, urgencyLabel } from '../urgency.js';
 import { displayTitle } from '../linkUtils.js';
 import {
@@ -65,11 +66,17 @@ export default function MonthlyReport() {
   );
   const [prevCompletions, setPrevCompletions] = useState(null);
 
-  // Current-state fetches (once).
+  // Kept-alive pane (viewPane.jsx): refreshToken bumps each time Reports is
+  // shown again; the fetches below rerun on it without clearing what is on
+  // screen (only a period change clears, as before).
+  const refreshToken = useRefreshToken();
+  useViewReady((tasks !== null || tasksError !== null) && (completions !== null || compError !== null));
+
+  // Current-state fetches (on mount and each return to Reports).
   useEffect(() => {
     fetchTasks().then(setTasks).catch((e) => setTasksError(e.message));
     fetchReadingBooks().then(setBooks).catch(() => setBooks([]));
-  }, []);
+  }, [refreshToken]);
 
   // Snapshot pressure is read when History is first opened, not on mount:
   // the Today view records today's snapshot as it loads, and fetching in
@@ -79,7 +86,7 @@ export default function MonthlyReport() {
   useEffect(() => {
     if (!historyOpened) return;
     fetchSnapshotPressure(60).then(setSnapshot).catch(() => setSnapshot({ rows: [], dates: [] }));
-  }, [historyOpened]);
+  }, [historyOpened, refreshToken]);
 
   // Period completions (refetch on period change).
   useEffect(() => {
@@ -103,6 +110,13 @@ export default function MonthlyReport() {
       .then(setPrevCompletions)
       .catch(() => setPrevCompletions([]));
   }, [prevRange.start, prevRange.end]);
+
+  // Period data, refreshed in place on return (no reset to the loading state).
+  useOnReactivate(() => {
+    fetchCompletions(start, end).then(setCompletions).catch((e) => setCompError(e.message));
+    fetchHiatusPeriodsInRange(start, end).then(setHiatusPeriods).catch(() => {});
+    fetchCompletions(prevRange.start, prevRange.end).then(setPrevCompletions).catch(() => {});
+  });
 
   const taskMap = useMemo(() => new Map((tasks || []).map((t) => [t.id, t])), [tasks]);
   const activity = useMemo(

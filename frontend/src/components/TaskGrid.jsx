@@ -30,6 +30,7 @@ import { FILTERS, FILTER_LABELS, PRIMARY_FILTERS, taskPassesFilter } from '../fi
 import { GROUP_MODES, groupTasks, uniqueSections } from '../grouping.js';
 import { checkInTaskIds, isVisibleInMonth } from '../monthVisibility.js';
 import { matchKeybind, resolveKeybinds, jumpDigit, canDismiss } from '../keybinds.js';
+import { useOnReactivate, usePaneActiveRef, useViewReady } from '../viewPane.jsx';
 import GroupSelect from './GroupSelect.jsx';
 
 // ---------------------------------------------------------------------------
@@ -79,6 +80,13 @@ function monthRangeLabel(year, month) {
 // ---------------------------------------------------------------------------
 
 const LS_KEY = 'taskos-col-widths';
+
+function readQuickJumpEnabled() {
+  try {
+    const saved = localStorage.getItem('taskos-settings');
+    return (saved ? JSON.parse(saved) : {}).quickJumpEnabled ?? true;
+  } catch { return true; }
+}
 
 // Last loaded grid data (perf pass). Switching pages unmounts TaskGrid; without
 // this, coming back to the Grid showed "Loading…" while six requests ran and
@@ -322,14 +330,9 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
   // null = closed; or { type: 'quick', value: '', error: '' }
   const [jumpMode, setJumpMode] = useState(null);
 
-  // Quick Jump enabled — read from taskos-settings on mount; never changes during grid's life.
-  // (Settings tab unmounts TaskGrid, so value is always fresh on tab switch.)
-  const [quickJumpEnabled] = useState(() => {
-    try {
-      const saved = localStorage.getItem('taskos-settings');
-      return (saved ? JSON.parse(saved) : {}).quickJumpEnabled ?? true;
-    } catch { return true; }
-  });
+  // Quick Jump enabled — read from taskos-settings on mount and again each
+  // time the Grid is shown (it stays mounted while Settings is open).
+  const [quickJumpEnabled, setQuickJumpEnabled] = useState(readQuickJumpEnabled);
 
   // Cell notes — P5. Parallel map to completions: `${taskId}:${date}` → string.
   const [notes, setNotes] = useState(() => cached?.notes ?? {});
@@ -610,6 +613,17 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  // Kept-alive pane (viewPane.jsx): report the first load, and each time the
+  // Grid is shown again refresh in the background — data other views may have
+  // changed, plus the Settings-owned keybinds and Quick Jump flag.
+  const paneActiveRef = usePaneActiveRef();
+  useViewReady(!loading);
+  useOnReactivate(() => {
+    loadData();
+    setResolvedKb(resolveKeybinds());
+    setQuickJumpEnabled(readQuickJumpEnabled());
+  });
 
   // Manual recovery from a failed/timed-out load — no app restart needed.
   const retryLoad = useCallback(() => { loadData({ gate: true }); }, [loadData]);
@@ -1459,8 +1473,8 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
   const skipFocusReturnRef = useRef(false);
 
   // Resolved keybinds — merged defaults + any localStorage overrides.
-  // Resolved once on mount; future editing UI will update this via state.
-  const [resolvedKb]    = useState(resolveKeybinds);
+  // Re-resolved each time the Grid is shown (Settings may have changed them).
+  const [resolvedKb, setResolvedKb] = useState(resolveKeybinds);
   const keybindsRef     = useRef(resolvedKb);
 
   // Sync refs each render — always current before any async event fires.
@@ -1567,10 +1581,11 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
     helpWasOpenRef.current = helpOpen;
   }, [helpOpen]);
 
-  // Register once on mount; TaskGrid only mounts on the Tasks sheet, so the
-  // handler is automatically removed when the user switches to another tab.
+  // Register once on mount. The Grid stays mounted while other views are
+  // shown, so the handlers do nothing while its pane is hidden.
   useEffect(() => {
     function onKeyDown(e) {
+      if (!paneActiveRef.current) return;
       const {
         handleIncrement, handleClear, handleSetCount,
         openAdd, openEdit, setSelectedCell, closeModal, setHelpOpen,
@@ -1855,6 +1870,7 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
     }
 
     function onKeyUp(e) {
+      if (!paneActiveRef.current) return;
       if (e.key === 'Shift') {
         const buf = numericBufferRef.current;
         if (buf !== null) confirmRowJump(buf);

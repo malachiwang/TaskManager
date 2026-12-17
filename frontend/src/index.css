@@ -609,6 +609,23 @@ body {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  position: relative;
+}
+
+/* Kept-alive view panes (viewPane.jsx): every opened view stays mounted,
+   stacked at the same size, laid out exactly as .app-main lays out a single
+   view. Hidden panes keep their layout (visibility, not display), so showing
+   one again is a repaint — no relayout, no blank frame. */
+.view-pane {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.view-pane:not(.is-active) {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 /* -------------------------------------------------------------------------

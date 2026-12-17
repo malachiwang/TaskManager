@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useRefreshToken } from '../viewPane.jsx';
 import { fetchForecast, fetchPatternsReport } from '../api.js';
 import { displayTitle } from '../linkUtils.js';
 
@@ -22,10 +23,11 @@ export default function SemesterSignals({ tasks }) {
   const [forecast, setForecast] = useState(null);
   const [patterns, setPatterns] = useState(null);
 
+  const refreshToken = useRefreshToken(); // reruns on each return to Reports
   useEffect(() => {
     fetchForecast(6).then(setForecast).catch(() => setForecast(null));
     fetchPatternsReport().then(setPatterns).catch(() => setPatterns(null));
-  }, []);
+  }, [refreshToken]);
 
   // ── Upcoming load: call out a week that stands out from its neighbors ────
   let loadCard = null;

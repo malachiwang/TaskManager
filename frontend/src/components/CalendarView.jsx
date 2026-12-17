@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { canDismiss, resolveKeybinds } from '../keybinds.js';
+import { useOnReactivate, usePaneActiveRef, useViewReady } from '../viewPane.jsx';
 import {
   fetchTasks, fetchSessions, fetchDepthWindows, fetchCompletions,
   createTask, updateTask, deleteTask,
@@ -344,11 +345,15 @@ export default function CalendarView({ placeRequest = null, onPlaceRequestConsum
   const rangeEnd = dates[dates.length - 1];
 
   // ── Now indicator — updates every 30s ──────────────────────────────────────
+  // Only while the Calendar is on screen: it stays mounted behind other views,
+  // and a hidden tick would keep re-rendering and polling reminders for
+  // nothing. Coming back catches up immediately (useOnReactivate below).
+  const paneActiveRef = usePaneActiveRef();
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
-    const t = setInterval(() => setNowTick(Date.now()), 30_000);
+    const t = setInterval(() => { if (paneActiveRef.current) setNowTick(Date.now()); }, 30_000);
     return () => clearInterval(t);
-  }, []);
+  }, [paneActiveRef]);
   const nowDate = new Date(nowTick);
   const nowIso = isoDate(nowDate);
   const nowMin = nowDate.getHours() * 60 + nowDate.getMinutes();
@@ -419,8 +424,12 @@ export default function CalendarView({ placeRequest = null, onPlaceRequestConsum
   }, [rangeStart, rangeEnd]);
 
   // Reminders + Good Fits track the clock: refresh with the 30s now-tick.
+  // (Skipped for the tick that a return to the Calendar sets: loadData
+  // already fetches both then.)
+  const tickFetchedByLoadRef = useRef(false);
   useEffect(() => {
     if (loading) return;
+    if (tickFetchedByLoadRef.current) { tickFetchedByLoadRef.current = false; return; }
     let stale = false;
     (async () => {
       try {
@@ -434,6 +443,16 @@ export default function CalendarView({ placeRequest = null, onPlaceRequestConsum
   useEffect(() => {
     loadData({ gate: !loadedOnce.current });
   }, [loadData]);
+
+  // Kept-alive pane (viewPane.jsx): report the first load; on each return,
+  // refresh in the background (loadData without the gate keeps the current
+  // week on screen) and move the now-line, which also refreshes reminders.
+  useViewReady(!loading);
+  useOnReactivate(() => {
+    tickFetchedByLoadRef.current = true;
+    setNowTick(Date.now());
+    loadData();
+  });
 
   // Initial scroll to morning so the working day is on screen.
   useEffect(() => {
@@ -515,6 +534,7 @@ export default function CalendarView({ placeRequest = null, onPlaceRequestConsum
   // ── Keyboard ───────────────────────────────────────────────────────────────
   useEffect(() => {
     function onKey(e) {
+      if (!paneActiveRef.current) return; // pane hidden — another view has the keys
       // ⌘K / Ctrl+K toggles the command palette from anywhere, including
       // inputs — it is modifier-chorded, so it can never be typed by
       // accident (§14). Everything else respects editable focus below.

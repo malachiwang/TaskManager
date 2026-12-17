@@ -82,16 +82,25 @@ function blend(R, x, y, rgb, a) {
   b[i + 3] = a + b[i + 3] * k;
 }
 
+// Returns false (and pushes nothing) when the art is pixel-identical to the
+// last flush — the caller then skips the frame entirely.
 function rasterFlush(R, artCtx) {
   const b = R.buf; const d = R.img.data;
+  let changed = !R.flushed;
   for (let i = 0; i < b.length; i += 4) {
     const A = b[i + 3];
+    let r = 0; let g = 0; let bl = 0; let al = 0;
     if (A > 0) {
-      d[i] = Math.round(b[i] / A); d[i + 1] = Math.round(b[i + 1] / A); d[i + 2] = Math.round(b[i + 2] / A);
-      d[i + 3] = Math.round(A * 255);
-    } else { d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0; }
+      r = Math.round(b[i] / A); g = Math.round(b[i + 1] / A); bl = Math.round(b[i + 2] / A);
+      al = Math.round(A * 255);
+    }
+    if (!changed && (d[i] !== r || d[i + 1] !== g || d[i + 2] !== bl || d[i + 3] !== al)) changed = true;
+    d[i] = r; d[i + 1] = g; d[i + 2] = bl; d[i + 3] = al;
   }
+  if (!changed) return false;
+  R.flushed = true;
   artCtx.putImageData(R.img, 0, 0);
+  return true;
 }
 
 // Bresenham line on the art grid.
@@ -290,6 +299,7 @@ export default function TopBarNetwork({ className = '', followBanner = false }) 
       // "Off") there is no animation loop to repaint it, so redraw the still
       // frame here — before tm-clean 23 the banner ended up blank.
       if (reduced) draw();
+      else if (raster || !pixelMode) { if (raster) raster.flushed = false; drawNow(); }
     }
 
     function drawPixel() {
@@ -321,7 +331,7 @@ export default function TopBarNetwork({ className = '', followBanner = false }) 
       } else {
         for (const n of nodes) blend(R, Math.round(n.x / PIXEL), Math.round(n.y / PIXEL), WHITE, 0.55);
       }
-      rasterFlush(R, artCtx);
+      if (!rasterFlush(R, artCtx)) return;
       ctx.clearRect(0, 0, w, h);
       ctx.imageSmoothingEnabled = false;
       ctx.globalAlpha = pixelBlossom ? 0.9 : 1;
@@ -370,7 +380,7 @@ export default function TopBarNetwork({ className = '', followBanner = false }) 
       }
     }
 
-    function step() {
+    function physicsStep() {
       const { w, h } = sizeRef.current;
       const nodes = nodesRef.current;
       const p = pointerRef.current;
@@ -413,8 +423,75 @@ export default function TopBarNetwork({ className = '', followBanner = false }) 
         else if (n.y > h) { n.y = h; n.vy = -n.vy * 0.6; }
       }
       if (pixelBlossom) stepPetals();
+    }
+
+    // ── Scheduling (perf pass) ────────────────────────────────────────────
+    // The simulation still advances in fixed 60 Hz steps — same motion, same
+    // random sequence per step — but a frame is only drawn when it would look
+    // different: Network redraws once some node has moved DRAW_EPS css px
+    // since the last frame (an idle drift is ~1–2 px/s, so ~60 frames a
+    // second were sub-pixel repaints of the same picture); the pixel banners
+    // redraw only when the art raster actually changed. Between frames the
+    // loop sleeps on a timer sized to when the next visible change is due.
+    // While the cursor is over the bar, or nodes move fast, it runs every
+    // display frame exactly as before. It stops completely while the window
+    // is unfocused or hidden, and resumes from where it paused.
+    function maxSpeed() {
+      let v = 0;
+      for (const n of nodesRef.current) v = Math.max(v, Math.abs(n.vx), Math.abs(n.vy));
+      if (pixelBlossom) for (const p of petals) v = Math.max(v, p.vy * PIXEL);
+      return v;
+    }
+    function displacementSinceDraw() {
+      const nodes = nodesRef.current;
+      if (drawnPos.length !== nodes.length * 2) return Infinity;
+      let m = 0;
+      for (let i = 0; i < nodes.length; i += 1) {
+        m = Math.max(m, Math.abs(nodes[i].x - drawnPos[2 * i]), Math.abs(nodes[i].y - drawnPos[2 * i + 1]));
+      }
+      return m;
+    }
+    function drawNow() {
       draw();
-      rafRef.current = requestAnimationFrame(step);
+      const nodes = nodesRef.current;
+      drawnPos = new Float32Array(nodes.length * 2);
+      for (let i = 0; i < nodes.length; i += 1) { drawnPos[2 * i] = nodes[i].x; drawnPos[2 * i + 1] = nodes[i].y; }
+    }
+    function tick() {
+      rafRef.current = 0;
+      timerId = 0;
+      const now = performance.now();
+      // Cap the catch-up so a long sleep can't produce a burst of steps.
+      acc = Math.min(acc + (now - lastTime), 250);
+      lastTime = now;
+      while (acc >= STEP_MS) { physicsStep(); acc -= STEP_MS; }
+      if (pixelMode) drawNow(); // drawPixel itself skips unchanged rasters
+      else if (pointerRef.current.active || displacementSinceDraw() >= DRAW_EPS) drawNow();
+      schedule();
+    }
+    function schedule() {
+      if (paused || rafRef.current || timerId) return;
+      let delay = 0;
+      if (!pointerRef.current.active) {
+        const speed = maxSpeed(); // css px per step
+        const room = pixelMode ? PIXEL_EPS : Math.max(0, DRAW_EPS - displacementSinceDraw());
+        delay = speed > 0 ? Math.min(MAX_IDLE_MS, (room / speed) * STEP_MS) : MAX_IDLE_MS;
+      }
+      if (delay < 2 * STEP_MS) rafRef.current = requestAnimationFrame(tick);
+      else timerId = setTimeout(tick, delay);
+    }
+    function stopLoop() {
+      cancelAnimationFrame(rafRef.current);
+      clearTimeout(timerId);
+      rafRef.current = 0;
+      timerId = 0;
+    }
+    function onActivity() {
+      const background = document.hidden || !document.hasFocus();
+      if (background === paused) return;
+      paused = background;
+      if (paused) stopLoop();
+      else { lastTime = performance.now(); acc = 0; schedule(); }
     }
 
     function onPointerMove(e) {
@@ -424,18 +501,20 @@ export default function TopBarNetwork({ className = '', followBanner = false }) 
         y: e.clientY - rect.top,
         active: true,
       };
+      if (timerId) { clearTimeout(timerId); timerId = 0; schedule(); }
     }
     function onPointerLeave() {
       pointerRef.current.active = false;
     }
-    function onVisibility() {
-      if (document.hidden) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = 0;
-      } else if (!reduced && !rafRef.current) {
-        rafRef.current = requestAnimationFrame(step);
-      }
-    }
+    const STEP_MS = 1000 / 60;
+    const DRAW_EPS = 0.25;      // css px — smallest node movement worth a frame
+    const PIXEL_EPS = 1;        // css px — pixel banners: check about once per art step
+    const MAX_IDLE_MS = 500;
+    let drawnPos = new Float32Array(0);
+    let lastTime = performance.now();
+    let acc = 0;
+    let timerId = 0;
+    let paused = false;
 
     resize();
 
@@ -453,18 +532,23 @@ export default function TopBarNetwork({ className = '', followBanner = false }) 
       // pointer-events:none). Touch is left as idle drift only.
       parent.addEventListener('pointermove', onPointerMove);
       parent.addEventListener('pointerleave', onPointerLeave);
-      document.addEventListener('visibilitychange', onVisibility);
-      rafRef.current = requestAnimationFrame(step);
+      document.addEventListener('visibilitychange', onActivity);
+      window.addEventListener('focus', onActivity);
+      window.addEventListener('blur', onActivity);
+      paused = document.hidden || !document.hasFocus();
+      schedule();
     }
 
     return () => {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = 0;
+      stopLoop();
+      paused = true;
       if (ro) ro.disconnect();
       else window.removeEventListener('resize', resize);
       parent.removeEventListener('pointermove', onPointerMove);
       parent.removeEventListener('pointerleave', onPointerLeave);
-      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('visibilitychange', onActivity);
+      window.removeEventListener('focus', onActivity);
+      window.removeEventListener('blur', onActivity);
     };
   }, [motionLevel, bannerStyle, banner.image, banner.position]); // eslint-disable-line react-hooks/exhaustive-deps
 

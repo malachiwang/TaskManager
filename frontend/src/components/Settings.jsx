@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { downloadExportBackup, downloadExportSheet, restoreBackup, fetchDoc, uploadBannerImage, deleteBannerImage } from '../api.js';
 import CsvImport from './CsvImport.jsx';
+import { usePaneActiveRef } from '../viewPane.jsx';
 import {
   KEYBINDS, KB_GROUP_ORDER, FIXED_SHORTCUTS, FIXED_REASON_LABELS,
   loadKbOverrides, writeKbOverrides, buildResolvedFromOverrides,
@@ -163,6 +164,10 @@ export default function Settings({ sheetMonth = null }) {
 
   // Recording state: which action is being recorded, and any inline error.
   const [recordingAction, setRecordingAction] = useState(null);
+  // Settings stays mounted behind other views (viewPane.jsx): a keybind
+  // recording left running when the page was left is cancelled by the first
+  // key pressed elsewhere, which then reaches the view on screen untouched.
+  const paneActiveRef = usePaneActiveRef();
   const [recordingError,  setRecordingError]  = useState('');
 
   // Static group/action structure — shape never changes.
@@ -175,12 +180,14 @@ export default function Settings({ sheetMonth = null }) {
 
   // ---------------------------------------------------------------------------
   // Keybind recording — capture next keydown while recording is active.
-  // TaskGrid is unmounted on the Settings tab so there is no handler conflict.
+  // Other views stay mounted but their handlers are inactive while Settings
+  // is shown; this capture-phase listener also runs before theirs.
   // ---------------------------------------------------------------------------
   useEffect(() => {
     if (!recordingAction) return;
 
     function captureKey(e) {
+      if (!paneActiveRef.current) { setRecordingAction(null); return; }
       // Pure modifier keys — ignore silently; user is still composing.
       if (['Shift', 'Control', 'Meta', 'Alt', 'CapsLock'].includes(e.key)) return;
 
