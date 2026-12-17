@@ -79,6 +79,14 @@ function monthRangeLabel(year, month) {
 // ---------------------------------------------------------------------------
 
 const LS_KEY = 'taskos-col-widths';
+
+// Last loaded grid data (perf pass). Switching pages unmounts TaskGrid; without
+// this, coming back to the Grid showed "Loading…" while six requests ran and
+// only then rendered. The grid now renders the month it last showed in the
+// first frame and revalidates in the background (the mount effect always
+// reloads), so nothing shown can stay stale for longer than one round-trip.
+// Kept in sync with the grid's own state, so local edits are never lost.
+let gridCache = null;
 const MIN_COL_WIDTH = 24;
 
 // Default widths (px) matching the original CSS layout.
@@ -271,9 +279,18 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
     [viewMonth.year, viewMonth.month],
   );
 
-  const [tasks, setTasks] = useState([]);
-  const [completions, setCompletions] = useState({});
-  const [loading, setLoading] = useState(true);
+  // Seed from the cache only when it holds exactly the month being shown.
+  const [cached] = useState(() => (
+    gridCache && gridCache.start === dates[0] && gridCache.end === dates[dates.length - 1]
+      ? gridCache : null
+  ));
+  const loadedRangeRef = useRef(cached ? `${cached.start}|${cached.end}` : null);
+
+  const [tasks, setTasks] = useState(() => cached?.tasks ?? []);
+  const [completions, setCompletions] = useState(() => cached?.completions ?? {});
+  const [loading, setLoading] = useState(!cached);
+  // True while cache-seeded data awaits its first background reload.
+  const [revalidating, setRevalidating] = useState(!!cached);
   const [error, setError] = useState(null);
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -315,19 +332,19 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
   });
 
   // Cell notes — P5. Parallel map to completions: `${taskId}:${date}` → string.
-  const [notes, setNotes] = useState({});
+  const [notes, setNotes] = useState(() => cached?.notes ?? {});
 
   // Date-cell text overrides (P9.1) — map `${taskId}:${date}` → text. A key's
   // presence means that cell is in text mode (empty string is a valid, empty
   // text cell). editingOverrideCell mirrors editingTextCell for meta cells.
-  const [cellOverrides, setCellOverrides] = useState({});
+  const [cellOverrides, setCellOverrides] = useState(() => cached?.cellOverrides ?? {});
   const [editingOverrideCell, setEditingOverrideCell] = useState(null);
 
   // Hiatus periods (P11.0) — persisted intervals overlapping the visible month.
   // hiatusCells derives the per-cell lookup every guard and renderer shares:
   // a `${taskId}:${date}` key is present iff that date falls inside an interval
   // (start inclusive; end inclusive; open interval = no end yet).
-  const [hiatusPeriods, setHiatusPeriods] = useState([]);
+  const [hiatusPeriods, setHiatusPeriods] = useState(() => cached?.hiatusPeriods ?? []);
 
   const hiatusCells = useMemo(() => {
     const set = new Set();
@@ -386,7 +403,7 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
 
   // Persisted manual section order (P12.1) — loaded with the grid data; the
   // single authority for SECTION-mode group order. Never derived from tasks.
-  const [sections, setSections] = useState([]);
+  const [sections, setSections] = useState(() => cached?.sections ?? []);
 
   // Derive computed layout (widths + sticky offsets) from overrides.
   const colLayout = useMemo(() => computeColLayout(colWidths), [colWidths]);
@@ -574,10 +591,21 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
         }
         setCellOverrides(overrideMap);
         setHiatusPeriods(hiatusList);
+        loadedRangeRef.current = `${start}|${end}`;
       })
       .catch((err) => setError(err.message))
-      .finally(() => setLoading(false));
+      .finally(() => { setLoading(false); setRevalidating(false); });
   }, [dates]);
+
+  // Mirror successfully loaded state into gridCache (see top of file). While a
+  // month change is in flight the state still belongs to the previous month,
+  // which the range check skips.
+  useEffect(() => {
+    const start = dates[0];
+    const end = dates[dates.length - 1];
+    if (loading || error || loadedRangeRef.current !== `${start}|${end}`) return;
+    gridCache = { start, end, tasks, sections, completions, notes, cellOverrides, hiatusPeriods };
+  }, [loading, error, dates, tasks, sections, completions, notes, cellOverrides, hiatusPeriods]);
 
   useEffect(() => {
     loadData();
@@ -600,32 +628,70 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
   // Completion handlers
   // ---------------------------------------------------------------------------
 
-  const handleIncrement = useCallback(async (taskId, date) => {
-    try {
-      const result = await upsertCompletion(taskId, date);
-      setCompletions((prev) => ({
-        ...prev,
-        [`${taskId}:${date}`]: result.completion_count,
-      }));
-      refreshTasks();
-    } catch (e) {
-      console.error('increment failed:', e);
-    }
-  }, [refreshTasks]);
-
-  const handleClear = useCallback(async (taskId, date) => {
-    try {
-      await deleteCompletion(taskId, date);
-      setCompletions((prev) => {
-        const next = { ...prev };
-        delete next[`${taskId}:${date}`];
-        return next;
+  // Optimistic completion writes (perf pass). The cell shows its new count in
+  // the same frame as the click; the request runs behind it. Writes to one cell
+  // are chained so they reach the server — and their responses come back — in
+  // click order, and only the latest write's response is applied (it carries
+  // the authoritative count). A failed write re-reads the month's completions
+  // from the server, which rolls the optimistic value back to the persisted
+  // truth; if that read fails too (backend unreachable), the cell is put back
+  // to the count it showed before the click — as before this change, a failed
+  // click leaves the grid as it was.
+  const writeChainRef = useRef(new Map());
+  const writeCompletion = useCallback((taskId, date, nextCount, request) => {
+    const key = `${taskId}:${date}`;
+    const before = completionsRef.current[key] || 0;
+    const start = dates[0];
+    const end = dates[dates.length - 1];
+    const setCount = (count) => setCompletions((prev) => {
+      if ((prev[key] || 0) === count) return prev;
+      const next = { ...prev };
+      if (count > 0) next[key] = count;
+      else delete next[key];
+      return next;
+    });
+    setCompletions((prev) => {
+      const count = nextCount(prev[key] || 0);
+      const next = { ...prev };
+      if (count > 0) next[key] = count;
+      else delete next[key];
+      return next;
+    });
+    const chain = writeChainRef.current;
+    const write = (chain.get(key) || Promise.resolve()).then(request, request);
+    chain.set(key, write);
+    return write
+      .then((count) => {
+        if (chain.get(key) !== write) return; // a later click on this cell decides
+        setCount(count);
+        refreshTasks();
+      }, (e) => {
+        console.error('completion write failed:', e);
+        if (chain.get(key) !== write) return;
+        return fetchCompletions(start, end)
+          .then((list) => {
+            const map = {};
+            for (const c of list) map[`${c.task_id}:${c.completion_date}`] = c.completion_count;
+            setCompletions(map);
+          })
+          .catch(() => setCount(before));
+      })
+      .finally(() => {
+        if (chain.get(key) === write) chain.delete(key);
       });
-      refreshTasks();
-    } catch (e) {
-      console.error('clear failed:', e);
-    }
-  }, [refreshTasks]);
+  }, [refreshTasks, dates]);
+
+  const handleIncrement = useCallback((taskId, date) => writeCompletion(
+    taskId, date,
+    (count) => count + 1,
+    async () => (await upsertCompletion(taskId, date)).completion_count,
+  ), [writeCompletion]);
+
+  const handleClear = useCallback((taskId, date) => writeCompletion(
+    taskId, date,
+    () => 0,
+    async () => { await deleteCompletion(taskId, date); return 0; },
+  ), [writeCompletion]);
 
   // ---------------------------------------------------------------------------
   // Task handlers
@@ -1188,26 +1254,14 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
     }
   }, []);
 
-  const handleSetCount = useCallback(async (taskId, date, count) => {
-    try {
+  const handleSetCount = useCallback((taskId, date, count) => writeCompletion(
+    taskId, date,
+    () => count,
+    async () => {
       const result = await setCompletionCount(taskId, date, count);
-      if (result.deleted) {
-        setCompletions((prev) => {
-          const next = { ...prev };
-          delete next[`${taskId}:${date}`];
-          return next;
-        });
-      } else {
-        setCompletions((prev) => ({
-          ...prev,
-          [`${taskId}:${date}`]: result.completion_count,
-        }));
-      }
-      refreshTasks();
-    } catch (e) {
-      console.error('setCount failed:', e);
-    }
-  }, [refreshTasks]);
+      return result.deleted ? 0 : result.completion_count;
+    },
+  ), [writeCompletion]);
 
   // ---------------------------------------------------------------------------
   // Date-cell text override handlers (P9.1)
@@ -1456,7 +1510,8 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
     setSelectedMetaCell(null);
   }, [searchTarget]);
   useEffect(() => {
-    if (!searchTarget || searchTarget.kind !== 'task' || loading) return undefined;
+    // Wait for fresh data: a search hit may be a task the cached grid predates.
+    if (!searchTarget || searchTarget.kind !== 'task' || loading || revalidating) return undefined;
     if (activeFilter !== FILTERS.ALL || searchQuery !== '') return undefined;
     const date = searchTarget.date && dates.includes(searchTarget.date) ? searchTarget.date : null;
     if (searchTarget.date && !date) return undefined; // month switch still pending
@@ -1470,7 +1525,7 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
       onTargetConsumed();
     });
     return () => cancelAnimationFrame(frame);
-  }, [searchTarget, loading, activeFilter, searchQuery, flatGroupedTasks, dates, onTargetConsumed]);
+  }, [searchTarget, loading, revalidating, activeFilter, searchQuery, flatGroupedTasks, dates, onTargetConsumed]);
 
   // Clear selectedCell when groupMode changes — render order may change completely.
   useEffect(() => {
@@ -1495,14 +1550,21 @@ export default function TaskGrid({ onScheduleTask = null, viewMonth: sharedMonth
   }, [helpOpen]);
 
   // Focus management: move focus into panel on open; return to trigger on close.
+  // Only on an actual close — on mount the panel was never open, and focusing
+  // the trigger then stole focus and forced a synchronous layout of the whole
+  // grid on every visit to the Grid (~half of its mount cost).
+  const helpWasOpenRef = useRef(false);
   useEffect(() => {
     if (helpOpen) {
       helpCloseBtnRef.current?.focus();
+    } else if (!helpWasOpenRef.current) {
+      // never opened (initial mount) — leave focus alone
     } else if (!skipFocusReturnRef.current) {
       helpBtnRef.current?.focus();
     } else {
       skipFocusReturnRef.current = false;
     }
+    helpWasOpenRef.current = helpOpen;
   }, [helpOpen]);
 
   // Register once on mount; TaskGrid only mounts on the Tasks sheet, so the

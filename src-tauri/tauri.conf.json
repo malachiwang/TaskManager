@@ -18,9 +18,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": [
-      "binaries/taskos-server"
-    ]
+    "resources": {
+      "binaries/taskos-server/": "sidecar/"
+    }
   },
   "app": {
     "windows": [

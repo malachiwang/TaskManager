@@ -8,7 +8,8 @@
 #   - Run from any directory — script resolves project root automatically.
 #
 # Output:
-#   src-tauri/binaries/taskos-server-<target-triple>
+#   src-tauri/binaries/taskos-server/   (PyInstaller onedir: executable + _internal/)
+#   Bundled by tauri.conf.json "resources" into Contents/Resources/sidecar/.
 #
 # Usage:
 #   ./scripts/build-sidecar.sh
@@ -79,20 +80,24 @@ echo "Target triple: $TARGET_TRIPLE"
 DIST_DIR="$PROJECT_ROOT/dist-sidecar"
 WORK_DIR="$PROJECT_ROOT/build-sidecar-tmp"
 BINARIES_DIR="$PROJECT_ROOT/src-tauri/binaries"
-DEST_BIN="$BINARIES_DIR/taskos-server-$TARGET_TRIPLE"
+DEST_DIR="$BINARIES_DIR/taskos-server"
 
-# Remove stale sidecar binary so a failed build doesn't leave old binary in place.
-rm -f "$DEST_BIN"
-# Remove stale onedir output if a previous run used --onedir.
-rm -rf "$DIST_DIR/taskos-server"
+# Remove the staged sidecar so a failed build doesn't leave an old one in
+# place, plus the pre-onedir single-file binary (taskos-server-<triple>).
+rm -rf "$DEST_DIR" "$DIST_DIR/taskos-server"
+rm -f "$BINARIES_DIR/taskos-server-$TARGET_TRIPLE"
 
 # ---------------------------------------------------------------------------
-# 4. Run PyInstaller (--onefile for Tauri sidecar compatibility)
+# 4. Run PyInstaller (--onedir)
 #
-# --onefile: embeds Python runtime + all modules into a single self-extracting
-#   binary. Required for Tauri externalBin, which bundles a single file — not
-#   a directory tree. The --onedir output requires an adjacent _internal/ folder
-#   which Tauri cannot bundle alongside the sidecar executable.
+# --onedir, not --onefile: a onefile binary unpacks its whole Python runtime
+#   into a fresh temp directory on EVERY launch, and macOS security-scans
+#   every newly seen dylib there before it may load. Measured on the packaged
+#   sidecar: ~6 s from spawn to /health with --onefile on every launch, versus
+#   ~0.3 s with --onedir (the scan happens once, on the first launch after
+#   install, and is cached for the files inside the .app from then on).
+#   Tauri's externalBin only bundles single files, so the onedir tree ships
+#   through tauri.conf.json "resources" and lib.rs spawns it from there.
 #
 # --paths: adds project root to PyInstaller's module search path so that the
 #   backend package is found during static analysis.
@@ -105,9 +110,9 @@ rm -rf "$DIST_DIR/taskos-server"
 #   rather than the repo root.
 # ---------------------------------------------------------------------------
 
-echo "Building sidecar with PyInstaller (--onefile)..."
+echo "Building sidecar with PyInstaller (--onedir)..."
 pyinstaller \
-  --onefile \
+  --onedir \
   --name taskos-server \
   --distpath "$DIST_DIR" \
   --workpath "$WORK_DIR" \
@@ -141,23 +146,26 @@ pyinstaller \
   backend/server.py
 
 # ---------------------------------------------------------------------------
-# 5. Copy onefile binary to src-tauri/binaries/ with target-triple suffix
+# 5. Stage the onedir tree where tauri.conf.json "resources" picks it up
 # ---------------------------------------------------------------------------
 
-mkdir -p "$BINARIES_DIR"
+SRC_DIR="$DIST_DIR/taskos-server"
 
-SRC_BIN="$DIST_DIR/taskos-server"
-
-if [ ! -f "$SRC_BIN" ]; then
-  echo "ERROR: PyInstaller output not found at $SRC_BIN"
+if [ ! -x "$SRC_DIR/taskos-server" ]; then
+  echo "ERROR: PyInstaller output not found at $SRC_DIR/taskos-server"
   exit 1
 fi
 
-cp "$SRC_BIN" "$DEST_BIN"
-chmod +x "$DEST_BIN"
+mkdir -p "$BINARIES_DIR"
+# -L dereferences the few symlinks PyInstaller leaves inside
+# _internal/Python.framework. Tauri's resource copier would follow file
+# symlinks but silently drop directory symlinks, so stage plain files and
+# bundle exactly this tree. (Only _internal/Python is loaded at runtime; the
+# duplicates cost ~20 MB on disk.)
+cp -RL "$SRC_DIR" "$DEST_DIR"
 
 echo ""
 echo "Sidecar built successfully:"
-echo "  $DEST_BIN"
+echo "  $DEST_DIR/"
 echo ""
 echo "Next step: npm --prefix frontend run tauri:build"

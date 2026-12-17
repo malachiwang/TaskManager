@@ -116,7 +116,10 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   useEffect(() => {
     const MAX_WAIT_MS = 6000;
-    const RETRY_MS = 400;
+    // Short retry: an unreachable port fails the probe in ~1 ms (connection
+    // refused), so a long retry interval only adds dead time between the
+    // sidecar starting to listen and the app revealing itself.
+    const RETRY_MS = 25;
     let done = false;
     let retryTimer = null;
     let hardStopTimer = null;

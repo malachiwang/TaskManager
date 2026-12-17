@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 
 // A single date-grid cell.
 //
@@ -36,7 +36,13 @@ import { useRef } from 'react';
 // operations skip it. Underlying completions and text overrides are preserved
 // in data; the hiatus blank simply wins visually (for non-future dates).
 
-export default function DateCell({
+// Memoized (perf pass): every prop is a primitive or a TaskGrid callback that
+// is stable across renders (useCallback), so selecting a cell or toggling one
+// completion re-renders only the cells whose props actually changed instead of
+// every cell in the month (~2,000 for a typical grid).
+export default memo(DateCell);
+
+function DateCell({
   taskId,
   date,
   count,

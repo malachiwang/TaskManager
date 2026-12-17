@@ -15,6 +15,9 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-shell = "2"
 tauri-plugin-opener = "2"
+# Already in the tree via tauri (same version); used directly to resolve the
+# legacy app-data dir exactly as Tauri does, before the app is built.
+dirs = "6"
 
 [profile.release]
 codegen-units = 1
